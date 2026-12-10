@@ -146,7 +146,7 @@ Whether nesting really happened is judged by the native `subagent_stats.spawned`
 
 `max_parallel` must be in 1..16 (default 4); values above 16 return `config_error` and start nothing. Parallel write tasks must each carry an independent `worktree`; duplicate task IDs / worktree names conflict with `config_error`. No cross-batch global limit is built in this revision — the caller orchestrates phases (the DAG stays with the driving agent).
 
-> **16-way concurrency is unverified**: 16 is a configuration ceiling, not a verified capacity. Real-API parallel evidence currently reaches 2-way (see Verified Tests); 8-way and 16-way have not been run against the real API. Mock concurrency results must not be presented as real capacity proof.
+> **16-way concurrency is unverified**: 16 is a configuration ceiling, not a verified capacity. Real-API parallel evidence reaches 8-way (2026-12-10, short prompts; see Verified Tests); 16-way has not been run against the real API. Mock concurrency results must not be presented as real capacity proof.
 
 ## Task Modes
 
@@ -220,7 +220,7 @@ Real-API verification and mock verification are different kinds of evidence and 
 
 ### Real-API tests
 
-All of the following passed against real API calls (2026-12-08, CC 2.1.337):
+All of the following passed against real API calls (2026-12-08 and 2026-12-10, CC 2.1.337):
 
 | Test | Result |
 |---|---|
@@ -232,8 +232,13 @@ All of the following passed against real API calls (2026-12-08, CC 2.1.337):
 | parallel: 2 modify tasks, isolated worktrees | 2/2 ok; branches conflict-free, main repo untouched |
 | Bash whitelist grant | `Bash(sleep:*)` pattern matching worked |
 | config-error fallback | invalid cwd returned a config_error JSON instead of crashing |
+| role dispatch (`-Agent probe-reviewer`) | role system prompt applied (fixed reply); audit fields present |
+| nested-agent block | `subagent_event_summary.spawned = 0` (result text may still claim a subagent replied) |
+| mixed 2-way batch (with/without role) | 2/2 ok |
+| resume role rules | same-role resume ok; different role rejected with `config_error` |
+| 8-way parallel (real API) | 8/8 ok, wall clock 11.7 s, max overlap 8, single model, no 429/503 |
 
-Real parallel evidence reaches 2-way only. 8-way and 16-way real-API runs have not been performed; the 16-way concurrency ceiling is a configuration validation value.
+Real parallel evidence reaches 8-way (2026-12-10, short prompts). 16-way real-API runs have not been performed; the 16-way ceiling is a configuration validation value.
 
 ### Mock test suite (no real API calls)
 
@@ -257,7 +262,9 @@ Coverage:
 | batch ceiling & conflicts | `max_parallel=17` is `config_error` and starts nothing; the conflicting task of a duplicate worktree name is `config_error` |
 | `agents` discovery | fixture tree with a Chinese-named role, bad frontmatter and a duplicate name yields valid JSON with warnings/conflicts present; empty directory yields an empty `agents` array |
 | audit fields & nested ban | envelope carries `agent_requested`/`agent_resolved`/`effective_policy`; `disallowedTools` contains `Agent`/`Task`; review mode grants no unrestricted PowerShell/Bash and includes the read-only `PowerShell(git log:*)` whitelist |
-| timeout path | the fake CLI has no sleep-environment support, so this case reports SKIP (see suite notes) and never counts as a pass |
+| batch 16-way mock | 16 tasks at `max_parallel=16`: all 16 ok, ids complete and unique |
+| batch refill (20 tasks / 16 slots) | 20 tasks all ok, queue refill loses nothing and duplicates nothing |
+| timeout path | fake CLI sleeps via `CC_DELEGATE_FAKE_SLEEP_MS`; asserts `status=timeout` (PASS) |
 
 A mock pass proves argument passing and configuration validation against the fake CLI only. It does not prove a role actually took effect in a real session, that the model was not switched, that nested-agent blocking works in the real permission system, or any concurrency capacity; those require real-API envelopes, audit fields and `permission_denials` evidence. The pass/fail counts of a given run are whatever that run's `SUMMARY` and exit code say — the table above registers coverage, not a promised result.
 

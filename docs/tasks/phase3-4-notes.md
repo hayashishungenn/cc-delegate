@@ -6,7 +6,7 @@
 ## 证据边界
 
 - **mock 证据**：`tests/run-tests.ps1` 通过 `CC_DELEGATE_CLAUDE_EXE` 注入假 CLI（输出固定 result JSON，把启动参数逐行写入其同目录 `args.txt`）。mock 只能证明参数传递与配置校验行为，不得表述为真实 API 结果、真实角色生效证明或并发容量证明。
-- **真实 API 证据**：既有记录为 2026-12-08、CC 2.1.337 的 2 路并行修改任务（见 README「已验证测试」），以及 Phase 0 实验室记录（`docs/tasks/phase0-verification.md`，含 `--agent` 生效、未知角色硬失败、嵌套阻断对照、resume 角色保持四组实测）。
+- **真实 API 证据**：2026-12-08、CC 2.1.337 的 2 路并行修改任务；2026-12-10 的 8 路真实并发（8/8 ok，墙钟 11.7 s，见 `docs/tasks/phase5-concurrency-report.md`）、含角色派发、嵌套阻断（spawned=0）、2 路混合批次与 resume 角色规则；以及 Phase 0 实验室记录（`docs/tasks/phase0-verification.md`，含 `--agent` 生效、未知角色硬失败、嵌套阻断对照、resume 角色保持四组实测）。
 - 角色自述文本、`--agent` 请求值、`modelUsage` 三者均不构成子智能体实际调用证明。嵌套调用证据为原生 `subagent_stats.spawned` / `by_type`。
 
 ## 安全策略
@@ -51,7 +51,7 @@
 - `max_parallel` 合法范围 1..16，默认 4；超出上限（>16）返回 `config_error` 且不启动任务。保留动态补位：每任务独立 PID、独立超时、独立取消标记、独立日志。
 - 并行写任务必须各带独立 `worktree`（独立 `cc-delegate/<name>` 分支）；重复任务 ID、重复 worktree 名在校验层判冲突（`config_error`），不依赖启动时序。只读任务可共享目录。既有未提交改动由调用方在验收/合并时确认，脚本不自动创建无关分支、不代为提交合并。
 - 跨批次全局限制本轮不建设：仅约束单批次，DAG 由主代理（ZCode）分阶段编排。不以父进程数冒充总并发，不引入永久锁式准入。
-- **16 路未真实测试（强制标注）**：16 是配置校验上限，不是已验证容量。真实 API 并行证据上限为 2 路（2026-12-08）；8 路、16 路均未做真实 API 测试，额度允许时补测并记录成功率/耗时/token/实际模型后方可更新本结论。任何文档、汇报引用 16 路时必须带此标注；mock 通过不改变该状态。
+- **16 路未真实测试（强制标注）**：16 是配置校验上限，不是已验证容量。真实 API 并行证据上限为 8 路（2026-12-10，8/8 ok、墙钟 11.7 s、单任务 5.3–7.8 s、input 200084/output 928、单一模型、无 429/503，详见 `phase5-concurrency-report.md`）；该结果为极短 prompt，不能外推长任务或工具密集任务容量。16 路真实 API 未测，引用 16 路时必须带此标注；mock 通过不改变该状态。
 
 ## 429/503 策略
 
@@ -75,15 +75,15 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File tests/run-tests.ps1
 
 | 结果 | 用例 |
 |---|---|
-| PASS（16） | doctor；无角色不传 `--agent`；probe 传 `--agent probe`；未知角色与两种非法名称的 `config_error` 且假 CLI 未启动；危险角色默认拒绝与 `-AllowUnsafeAgent` 放行；batch 混合两条 ok 且逐条参数快照正确；`max_parallel=17` 的 `config_error`；重复 worktree 冲突任务 `config_error`；`agents` 中文/坏 frontmatter/重名与空目录两条；envelope 审计字段；嵌套 `Agent`/`Task` 禁用；review 模式 PowerShell 无无限制放行且含 `PowerShell(git log:*)` |
+| PASS（19） | doctor；无角色不传 `--agent`；probe 传 `--agent probe`；未知角色与两种非法名称的 `config_error` 且假 CLI 未启动；危险角色默认拒绝与 `-AllowUnsafeAgent` 放行；batch 混合两条 ok 且逐条参数快照正确；`max_parallel=17` 的 `config_error`；重复 worktree 冲突任务 `config_error`；`agents` 中文/坏 frontmatter/重名与空目录两条；envelope 审计字段；嵌套 `Agent`/`Task` 禁用；review 模式 PowerShell 无无限制放行且含 `PowerShell(git log:*)`；超时路径（假 CLI 睡眠）；batch 16 路全量完成；batch 20 任务/16 并发动态补位 |
 | FAIL（0） | 无 |
-| SKIP（1） | 超时路径：假 CLI 源码无睡眠环境变量能力，无法确定性触发超时，按套件规则跳过且不计通过 |
+| SKIP（0） | 无（假 CLI 已支持 `CC_DELEGATE_FAKE_SLEEP_MS`，超时路径转正为 PASS） |
 
-汇总行：`SUMMARY pass=16 fail=0 skip=1 total=17`，退出码 0。以上为 mock 结果，不改变真实 API 未验证项的口径。
+汇总行：`SUMMARY pass=19 fail=0 skip=0 total=19`，退出码 0。以上为 mock 结果，不改变真实 API 未验证项的口径。
 
 未验证项（不得用 mock 结果填充）：
 
-- 8 路、16 路真实 API 并发（见并发结论强制标注）。
+- 16 路真实 API 并发（8 路已完成，见并发结论与 `phase5-concurrency-report.md`）。
 - 角色 frontmatter `model`/`permissionMode`/`tools`/`disallowedTools`/`hooks`/`mcpServers`/`skills`/`memory` 对真实约束的影响（Phase 0 仅实测正文系统提示生效与 CLI 侧禁用参数）。
 - 插件角色发现范围与命名空间、内置角色完整枚举（发现端标 `unknown`）。
 - 同名 project/user 优先级的真实运行对照（实验室环境无用户级 agents）。

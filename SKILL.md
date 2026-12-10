@@ -61,7 +61,7 @@ pwsh .../cc-delegate.ps1 agents -Cwd C:/repo
 2. `agents -Cwd <工作目录>` 获取角色清单;记录 warnings/conflicts,坏文件与重名先处理再选角。
 3. 按任务类型、角色描述、声明权限/模型、可写范围、任务依赖选角;每条任务写明 `agent`(或明确不用角色)、选择理由、输入、输出路径、验收条件。
 4. 无合适角色时记录缺失并走普通会话;显式指定后校验失败(`config_error`)不回退、不换角重派,先修正清单。
-5. 单任务用 `run -Agent`,多任务用 `batch`(`tasks[].agent` 可逐条不同);并行写任务各带独立 `worktree`;`max_parallel` 合法范围 1..16,默认 4,大于 16 返回 `config_error` 且不启动(16 路真实 API 未验证,只按配置上限理解)。
+5. 单任务用 `run -Agent`,多任务用 `batch`(`tasks[].agent` 可逐条不同);并行写任务各带独立 `worktree`;`max_parallel` 合法范围 1..16,默认 4,大于 16 返回 `config_error` 且不启动(8 路真实 API 已验证,16 路未验证,只按配置上限理解)。
 6. 回收 envelope 后逐项核对审计字段与实际模型(见验收清单),再做 diff/结果验收与提交;429/503 不自动重放可能已写文件的任务。
 
 ### run:单任务执行
@@ -133,7 +133,7 @@ pwsh .../cc-delegate.ps1 batch -TasksFile tasks.json -OutFile results.json
 
 进程级并行,每个任务独立 PID、独立超时/取消/日志。**并行代码修改必须各带独立 `worktree`**,避免文件冲突;只读任务可共享目录。每条任务可单独带 `agent` 字段(同一批可混用不同角色);不带 `agent` 的任务保持旧版普通会话行为,旧 `tasks.json` 无需改动即可继续跑。`agent_reason`/`output`/`acceptance` 是给 ZCode 的任务清单约定字段,脚本不消费,供验收时核对。
 
-并发与冲突规则:`max_parallel` 合法范围 1..16,默认 4;大于 16 返回 `config_error` 且不启动任何任务。重复任务 ID、重复 `worktree` 名由冲突校验拦截(`config_error`),不靠启动先后碰运气。16 路是配置上限,真实 API 未验证(既有真实并行证据为 2 路),不得把 mock 结果称为 16 路容量证明。429/503 只记录原因:确认未产生副作用的请求才允许有界处理,可能已写文件的任务不自动重放、不换模型绕过限额,先核对会话与 worktree 状态再决定 resume 或重派。
+并发与冲突规则:`max_parallel` 合法范围 1..16,默认 4;大于 16 返回 `config_error` 且不启动任何任务。重复任务 ID、重复 `worktree` 名由冲突校验拦截(`config_error`),不靠启动先后碰运气。16 路是配置上限,真实 API 未验证(真实并行证据为 8 路,2026-12-10,见 docs/tasks/phase5-concurrency-report.md),不得把 mock 结果称为 16 路容量证明。429/503 只记录原因:确认未产生副作用的请求才允许有界处理,可能已写文件的任务不自动重放、不换模型绕过限额,先核对会话与 worktree 状态再决定 resume 或重派。
 
 ### status / cancel
 

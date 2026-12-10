@@ -146,7 +146,7 @@ pwsh ... cc-delegate.ps1 run -Mode review -Agent probe-reviewer -PromptFile task
 
 `max_parallel` 合法范围 1..16,默认 4;大于 16 返回 `config_error` 且不启动任务。并行写任务必须各带独立 `worktree`,重复的任务 ID / worktree 名冲突返回 `config_error`。跨批次的全局并发限制本轮不建设,由调用方分阶段编排(DAG 由主代理控制)。
 
-> **16 路未验证**:16 是配置上限,不是已验证容量。截至本文记录,真实 API 并行验证仅到 2 路(见下方已验证测试表);8 路、16 路均未做真实 API 测试。mock 并发结果不得表述为真实容量证明。
+> **16 路未验证**:16 是配置上限,不是已验证容量。真实 API 并行验证已到 8 路(2026-12-10,短 prompt 任务,见下方已验证测试表);16 路未做真实 API 测试。mock 并发结果不得表述为真实容量证明。
 
 ## 任务模式
 
@@ -217,7 +217,7 @@ stdout 输出单个 JSON:
 
 ### 真实 API 测试
 
-以下路径均在真实调用下通过(2026-12-08,CC 2.1.337):
+以下路径均在真实调用下通过(2026-12-08 与 2026-12-10,CC 2.1.337):
 
 | 测试 | 结果 |
 |---|---|
@@ -229,8 +229,13 @@ stdout 输出单个 JSON:
 | 并行 2 修改任务 + 独立 worktree | 2/2 ok,分支互不冲突,主仓库未被改动 |
 | Bash 白名单放行 | `Bash(sleep:*)` 模式匹配生效 |
 | 配置错误兜底 | 无效 cwd 返回 config_error JSON,不崩栈 |
+| 角色派发(`-Agent probe-reviewer`) | 角色系统提示生效(固定回复);审计字段齐全 |
+| 嵌套 Agent 阻断 | `subagent_event_summary.spawned = 0`(结果文本仍可能声称子智能体已回复) |
+| 2 路混合批次(带/不带角色) | 2/2 ok |
+| resume 角色规则 | 同角色续跑 ok;换角色被 `config_error` 拒绝 |
+| 8 路真实 API 并行 | 8/8 ok,墙钟 11.7 秒,最大重叠 8,单一模型,无 429/503 |
 
-真实并行证据上限为 2 路。8 路与 16 路真实 API 未测试;16 路并发上限只是配置校验值。
+真实并行证据上限为 8 路(2026-12-10,短 prompt)。16 路真实 API 未测试;16 路并发上限只是配置校验值。
 
 ### Mock 测试套件(不打真实 API)
 
@@ -254,7 +259,9 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File tests/run-tests.ps1
 | batch 上限与冲突 | `max_parallel=17` 为 `config_error` 且不启动;重复 worktree 名的冲突任务为 `config_error` |
 | agents 发现 | 含中文角色、坏 frontmatter、重名 fixture 时输出合法 JSON 且 warnings/conflicts 存在;空目录 `agents` 为空数组 |
 | 审计字段与嵌套禁用 | envelope 含 `agent_requested`/`agent_resolved`/`effective_policy`;`disallowedTools` 含 `Agent`/`Task`;review 模式未无限制放行 PowerShell/Bash 且含 `PowerShell(git log:*)` 只读白名单 |
-| 超时路径 | 假 CLI 无睡眠环境变量能力,该项输出 SKIP(见套件说明),不计通过 |
+| batch 16 路 mock | `max_parallel=16` 跑 16 任务:16/16 ok,id 齐全无重复 |
+| batch 动态补位(20 任务/16 并发) | 20/20 ok,队列补位无丢失、无重复 |
+| 超时路径 | 假 CLI 通过 `CC_DELEGATE_FAKE_SLEEP_MS` 睡眠;断言 `status=timeout`(PASS) |
 
 mock 通过只证明对假 CLI 的参数传递与配置校验行为。它不能证明角色在真实会话中实际生效、模型未被替换、嵌套禁用在真实权限系统中的拦截效果,也不能证明任何并发容量;这些结论需要真实 API 运行的 envelope、审计字段与 `permission_denials` 证据。某次运行的真实通过/失败数以该次运行的 `SUMMARY` 与退出码为准,本文表格是覆盖范围登记,不是通过次数承诺。
 
