@@ -201,5 +201,5 @@ stdout 输出单个 JSON(envelope):
 
 ## 状态与日志
 
-- 状态目录:`~/.zcode/cc-delegate/`(`registry/` 任务注册表、`logs/<task_id>.log` 诊断日志、`doctor.json`)。
+- 状态目录:`<skill>/state/`(`registry/` 任务注册表、`logs/<task_id>.log` 诊断日志、`doctor.json`),位于 skill 目录内并已 gitignore;可用 `-StateDir` 覆盖。
 - 注册表每任务一个 JSON:status、PID、session_id、worktree、时间。`cancel` 通过注册表 PID 杀进程树。

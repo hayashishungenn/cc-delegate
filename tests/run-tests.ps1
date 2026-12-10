@@ -20,7 +20,7 @@
 [CmdletBinding()]
 param(
     [switch]$KeepWorkDir,
-    [string]$FakeExePath = 'C:/Users/Hayas/AppData/Local/Temp/cc-delegate-taskbook/fake/fake-claude.exe'
+    [string]$FakeExePath = ''
 )
 
 $ErrorActionPreference = 'Continue'
@@ -33,11 +33,6 @@ Remove-Item Env:CC_DELEGATE_ACTIVE -ErrorAction SilentlyContinue
 $script:RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $script:CcScript = Join-Path $script:RepoRoot 'scripts\cc-delegate.ps1'
 $script:FixturesRoot = Join-Path $PSScriptRoot 'fixtures'
-$script:FakeExe = $FakeExePath
-$script:FakeDir = Split-Path -Parent $FakeExePath
-$script:FakeArgsFile = Join-Path $script:FakeDir 'args.txt'
-$script:FakeExeEffective = $FakeExePath
-
 $pwshCandidate = Join-Path $PSHOME 'pwsh.exe'
 if (Test-Path $pwshCandidate) { $script:PwshExe = $pwshCandidate }
 else {
@@ -51,6 +46,29 @@ $script:TempState = Join-Path $script:TempRoot 'state'
 foreach ($d in @($script:TempRoot, $script:TempHome, $script:TempState)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
+
+# 假 CLI:默认从 tests/fake/FakeClaude.cs 现场编译(自包含);可用 -FakeExePath 覆盖
+$script:FakeSourcePath = [System.IO.Path]::Combine($PSScriptRoot, 'fake', 'FakeClaude.cs')
+if (-not $FakeExePath) {
+    if (-not (Test-Path -LiteralPath $script:FakeSourcePath)) { throw "未找到假 CLI 源码: $script:FakeSourcePath(可用 -FakeExePath 覆盖)" }
+    $buildDir = Join-Path $script:TempRoot 'build'
+    New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
+    $compiled = Join-Path $buildDir 'fake-claude.exe'
+    $csc = @(
+        'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe',
+        'C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe'
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $csc) { $cscCmd = Get-Command csc.exe -ErrorAction SilentlyContinue | Select-Object -First 1; if ($cscCmd) { $csc = $cscCmd.Source } }
+    if (-not $csc) { throw '未找到 csc.exe,无法编译假 CLI;请用 -FakeExePath 指定现成 exe' }
+    & $csc -nologo "-out:$compiled" $script:FakeSourcePath | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $compiled)) { throw "假 CLI 编译失败: $script:FakeSourcePath" }
+    $FakeExePath = $compiled
+}
+$script:FakeExe = $FakeExePath
+$script:FakeDir = Split-Path -Parent $FakeExePath
+$script:FakeArgsFile = Join-Path $script:FakeDir 'args.txt'
+$script:FakeExeEffective = $FakeExePath
+
 # 将假 CLI 复制到临时私有目录：args.txt 写在 exe 同目录，私有副本避免共用目录的并发覆盖
 if (Test-Path -LiteralPath $script:FakeExe) {
     $privateFakeDir = Join-Path $script:TempRoot 'fake'
@@ -648,7 +666,7 @@ try {
     }
 
     # 超时路径：假 CLI 源码不支持环境变量睡眠时跳过，不伪造通过
-    $fakeSourcePath = Join-Path $script:FakeDir 'FakeClaude.cs'
+    $fakeSourcePath = $script:FakeSourcePath
     $fakeSource = ''
     if (Test-Path $fakeSourcePath) { try { $fakeSource = [System.IO.File]::ReadAllText($fakeSourcePath, $script:Utf8NoBom) } catch { } }
     if ($fakeSource -match 'CC_DELEGATE_FAKE_SLEEP_MS') {

@@ -55,7 +55,11 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $script:Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 # ---------- 状态目录 ----------
-if (-not $StateDir) { $StateDir = Join-Path $env:USERPROFILE '.zcode\cc-delegate' }
+# 默认放在 skill 自身的 state/ 下(已 gitignore),保证本机 cc-delegate 相关文件只在 skills 目录内
+if (-not $StateDir) {
+    $skillRoot = Split-Path -Parent $PSScriptRoot
+    $StateDir = Join-Path $skillRoot 'state'
+}
 $script:RegistryDir = Join-Path $StateDir 'registry'
 $script:LogDir = Join-Path $StateDir 'logs'
 foreach ($d in @($StateDir, $script:RegistryDir, $script:LogDir)) {

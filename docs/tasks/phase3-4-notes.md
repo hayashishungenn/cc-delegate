@@ -114,6 +114,6 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File C:/Users/Hayas/.zcode/skills/cc-de
 
 注意事项：
 
-- `git revert` 只回滚代码与文档版本，不处理运行态：已创建的 `cc-delegate/<name>` worktree 分支与目录由调用方在验收后用 `worktree remove` 清理；`~/.zcode/cc-delegate/` 注册表与日志保留作审计，不随回滚删除。
+- `git revert` 只回滚代码与文档版本，不处理运行态：已创建的 `cc-delegate/<name>` worktree 分支与目录由调用方在验收后用 `worktree remove` 清理；skill 内 `state/` 注册表与日志保留作审计，不随回滚删除。
 - 文档与测试若与实现分属不同提交，按同一倒序原则逐个 revert 对应提交；仅回滚其中的一部分时，README/SKILL 中对应章节会与脚本行为不一致，需同步回退相应文档段落。
 - 回滚后旧 `tasks.json`（无 `agent` 字段）与无 `-Agent` 的 `run`/`resume` 保持兼容，行为回到普通会话路径。
