@@ -5,7 +5,7 @@
 .DESCRIPTION
   通过 `claude -p --output-format json` 委派任务,保留 CC 原生 Harness(hooks、权限系统、CLAUDE.md、MCP)。
   默认继承 CC 已配置的模型与 API(不传 --model);不修改认证配置;不静默切换模型;禁止递归委派。
-  命令: doctor | run | resume | batch | status | cancel | worktree
+  命令: doctor | run | resume | batch | agents | status | cancel | worktree
   接口细节见 references/cc-cli-interface.md(实测记录)。
 .EXAMPLE
   pwsh -NoProfile -ExecutionPolicy Bypass -File cc-delegate.ps1 run -Mode review -PromptFile task.md -Cwd C:/repo
@@ -15,7 +15,7 @@
 
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('doctor', 'run', 'resume', 'batch', 'status', 'cancel', 'worktree')]
+    [ValidateSet('doctor', 'run', 'resume', 'batch', 'agents', 'status', 'cancel', 'worktree')]
     [string]$Command = 'doctor',
 
     [string]$Prompt,
@@ -107,23 +107,28 @@ function Get-CcVersion([string]$ClaudeExe) {
 function Get-ModePreset([string]$ModeName) {
     $gitReadOnly = @('Bash(git log:*)', 'Bash(git diff:*)', 'Bash(git show:*)', 'Bash(git status:*)', 'Bash(git blame:*)', 'Bash(git rev-parse:*)')
     $testRunners = @('Bash(python:*)', 'Bash(python3:*)', 'Bash(pytest:*)', 'Bash(node:*)', 'Bash(npm test:*)', 'Bash(npm run test:*)', 'Bash(pwsh -File:*)')
+    # PowerShell shell 工具白名单:本机 CC 的 shell 工具名为 PowerShell,Bash(...) 规则覆盖不到
+    $psReadOnly = @('PowerShell(git log:*)', 'PowerShell(git status:*)', 'PowerShell(git diff:*)', 'PowerShell(git show:*)', 'PowerShell(git blame:*)', 'PowerShell(git rev-parse:*)', 'PowerShell(Get-Content:*)', 'PowerShell(Get-ChildItem:*)', 'PowerShell(Get-Location:*)', 'PowerShell(Test-Path:*)', 'PowerShell(Select-String:*)')
+    $psTestRunners = @('PowerShell(python:*)', 'PowerShell(pytest:*)', 'PowerShell(node:*)', 'PowerShell(npm test:*)', 'PowerShell(npm run test:*)', 'PowerShell(pwsh:*)')
+    # 所有模式统一禁用原生嵌套子智能体工具(Agent 与旧别名 Task),防止不受控的二级分发
+    $blockNested = @('Agent', 'Task')
     switch ($ModeName) {
         'review' {
-            return @{ allowed = $gitReadOnly; disallowed = @('Edit', 'Write', 'NotebookEdit'); permissionMode = '' }
+            return @{ allowed = ($gitReadOnly + $psReadOnly); disallowed = (@('Edit', 'Write', 'NotebookEdit') + $blockNested); permissionMode = '' }
         }
         'arch' {
-            return @{ allowed = $gitReadOnly; disallowed = @('Edit', 'Write', 'NotebookEdit'); permissionMode = '' }
+            return @{ allowed = ($gitReadOnly + $psReadOnly); disallowed = (@('Edit', 'Write', 'NotebookEdit') + $blockNested); permissionMode = '' }
         }
         'debug' {
             # Bug 排查:文件写入工具仍禁用,允许跑测试/复现命令(命令本身可能产生副作用,由任务内容决定)
-            return @{ allowed = ($gitReadOnly + $testRunners); disallowed = @('Edit', 'Write', 'NotebookEdit'); permissionMode = '' }
+            return @{ allowed = ($gitReadOnly + $testRunners + $psReadOnly + $psTestRunners); disallowed = (@('Edit', 'Write', 'NotebookEdit') + $blockNested); permissionMode = '' }
         }
         'modify' {
             # 代码修改:Edit/Write 自动批准;git 仅只读(提交由 ZCode 负责)
-            return @{ allowed = (@('Edit', 'Write', 'Read', 'Grep', 'Glob') + $gitReadOnly); disallowed = @(); permissionMode = 'acceptEdits' }
+            return @{ allowed = (@('Edit', 'Write', 'Read', 'Grep', 'Glob') + $gitReadOnly + $psReadOnly); disallowed = $blockNested; permissionMode = 'acceptEdits' }
         }
         'test' {
-            return @{ allowed = (@('Edit', 'Write', 'Read', 'Grep', 'Glob') + $gitReadOnly + $testRunners); disallowed = @(); permissionMode = 'acceptEdits' }
+            return @{ allowed = (@('Edit', 'Write', 'Read', 'Grep', 'Glob') + $gitReadOnly + $testRunners + $psReadOnly + $psTestRunners); disallowed = $blockNested; permissionMode = 'acceptEdits' }
         }
     }
 }
@@ -245,6 +250,311 @@ function Get-CcResumeAgentError([hashtable]$Spec) {
     }
     [Console]::Error.WriteLine("cc-delegate: resume 会话 $($Spec.resume) 未记录角色,本次不引入角色,按普通会话续跑")
     return $null
+}
+
+# 最小 frontmatter 解析(纯只读,不执行任何内容):返回 {ok, error, fields}。
+# 支持标量键、内联列表 [a, b] 与块列表(- item);嵌套键(缩进)忽略,顶层无法解析的行判为坏 frontmatter。
+function Get-CcFrontmatter([string]$Content) {
+    $result = @{ ok = $false; error = $null; fields = @{} }
+    if ($null -eq $Content) { $result.error = '文件为空'; return $result }
+    $lines = @($Content -split "`r?`n")
+    if ($lines.Count -eq 0 -or $lines[0].Trim() -ne '---') { $result.error = '缺少 frontmatter 起始 ---'; return $result }
+    $closeIndex = -1
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        $t = $lines[$i].Trim()
+        if ($t -eq '---' -or $t -eq '...') { $closeIndex = $i; break }
+    }
+    if ($closeIndex -lt 0) { $result.error = 'frontmatter 未闭合(缺少结束 ---)'; return $result }
+    $stripQ = {
+        param([string]$Value)
+        $t = $Value.Trim()
+        if ($t.Length -ge 2) {
+            $firstCh = $t.Substring(0, 1)
+            $lastCh = $t.Substring($t.Length - 1, 1)
+            if (($firstCh -eq '"' -and $lastCh -eq '"') -or ($firstCh -eq "'" -and $lastCh -eq "'")) { return $t.Substring(1, $t.Length - 2) }
+        }
+        return $t
+    }
+    $fields = @{}
+    $currentKey = $null
+    for ($i = 1; $i -lt $closeIndex; $i++) {
+        $rawLine = $lines[$i]
+        $trimmed = $rawLine.Trim()
+        if (-not $trimmed -or $trimmed.StartsWith('#')) { continue }
+        $indent = $rawLine.Length - $rawLine.TrimStart().Length
+        if ($trimmed -match '^-\s+(.*)$') {
+            $itemText = $Matches[1]
+            if (-not $currentKey) { $result.error = "frontmatter 列表项缺少所属键: $trimmed"; return $result }
+            $itemVal = & $stripQ $itemText
+            $cur = $fields[$currentKey]
+            if ($cur -is [System.Collections.Generic.List[object]]) {
+                [void]$cur.Add($itemVal)
+            } elseif ($cur -is [array]) {
+                $fields[$currentKey] = @($cur) + @($itemVal)
+            } elseif ($cur -is [string] -and $cur) {
+                $fields[$currentKey] = @($cur, $itemVal)
+            } else {
+                $fields[$currentKey] = @($itemVal)
+            }
+            continue
+        }
+        if ($indent -eq 0 -and $trimmed -match '^([A-Za-z0-9_-]+)\s*:\s*(.*)$') {
+            $key = $Matches[1]
+            $val = $Matches[2]
+            $currentKey = $key
+            $valTrim = $val.Trim()
+            if (-not $valTrim) { $fields[$key] = [System.Collections.Generic.List[object]]::new(); continue }
+            if ($valTrim.StartsWith('[') -and $valTrim.EndsWith(']')) {
+                $inner = $valTrim.Substring(1, $valTrim.Length - 2).Trim()
+                if (-not $inner) {
+                    $fields[$key] = @()
+                } else {
+                    $items = [System.Collections.Generic.List[object]]::new()
+                    foreach ($part in $inner.Split(',')) {
+                        $p = & $stripQ $part
+                        if ($p) { [void]$items.Add($p) }
+                    }
+                    $fields[$key] = $items.ToArray()
+                }
+                continue
+            }
+            $fields[$key] = & $stripQ $valTrim
+            continue
+        }
+        if ($indent -gt 0) { continue }
+        $result.error = "frontmatter 行无法解析: $trimmed"
+        return $result
+    }
+    foreach ($k in @($fields.Keys)) {
+        $v = $fields[$k]
+        if ($v -is [System.Collections.Generic.List[object]]) {
+            if ($v.Count -eq 0) { $fields[$k] = '' } else { $fields[$k] = $v.ToArray() }
+        }
+    }
+    $result.fields = $fields
+    $result.ok = $true
+    return $result
+}
+
+# result JSON 中 subagent_stats 的单项取值(字典或对象均可);缺失返回 $null
+function Get-CcStatValue($Stats, [string]$Key) {
+    if ($Stats -is [System.Collections.IDictionary]) {
+        if ($Stats.Contains($Key)) { return $Stats[$Key] }
+        return $null
+    }
+    if ($Stats -and ($Stats.PSObject.Properties.Name -contains $Key)) { return $Stats.$Key }
+    return $null
+}
+
+# 角色文件解析(只读):返回 {ok, error, name, description, model_declared, tools_declared}。
+# name 优先取 frontmatter,name 缺失时由相对路径推导(子目录以冒号映射命名空间,如 ns/foo.md -> ns:foo)。
+function Get-CcAgentFileInfo {
+    param([string]$FilePath, [string]$AgentsRoot)
+    $info = @{ ok = $false; error = $null; name = $null; description = $null; model_declared = $null; tools_declared = @() }
+    try {
+        $content = Read-Utf8File $FilePath
+    } catch {
+        $info.error = $_.Exception.Message
+        return $info
+    }
+    $fm = Get-CcFrontmatter $content
+    if (-not $fm.ok) { $info.error = $fm.error; return $info }
+    $fields = $fm.fields
+    $nameVal = $null
+    if ($fields.ContainsKey('name')) {
+        $nv = $fields['name']
+        if ($nv -is [array]) { $nv = $nv[0] }
+        if ($null -ne $nv -and ("$nv").Trim()) { $nameVal = ("$nv").Trim() }
+    }
+    if (-not $nameVal) {
+        $rel = [System.IO.Path]::GetRelativePath($AgentsRoot, $FilePath)
+        $parts = @($rel -split '[\\/]+' | Where-Object { $_ })
+        if ($parts.Count -eq 0) { $info.error = '无法由路径推导角色名'; return $info }
+        $lastSeg = $parts[$parts.Count - 1]
+        if ($lastSeg -like '*.md') { $lastSeg = $lastSeg.Substring(0, $lastSeg.Length - 3) }
+        $parts[$parts.Count - 1] = $lastSeg
+        $nameVal = ($parts -join ':')
+    }
+    $descVal = $null
+    if ($fields.ContainsKey('description')) {
+        $dv = $fields['description']
+        if ($dv -is [array]) { $dv = ($dv -join ' ') }
+        if ($null -ne $dv -and ("$dv").Trim()) { $descVal = ("$dv").Trim() }
+    }
+    $modelVal = $null
+    if ($fields.ContainsKey('model')) {
+        $mv = $fields['model']
+        if ($mv -is [array]) { $mv = $mv[0] }
+        if ($null -ne $mv -and ("$mv").Trim()) { $modelVal = ("$mv").Trim() }
+    }
+    $toolsList = @()
+    if ($fields.ContainsKey('tools')) {
+        $tv = $fields['tools']
+        $tmp = [System.Collections.Generic.List[object]]::new()
+        if ($tv -is [array]) {
+            foreach ($it in $tv) {
+                $s = ("$it").Trim()
+                if ($s) { [void]$tmp.Add($s) }
+            }
+        } elseif ($null -ne $tv -and ("$tv").Trim()) {
+            foreach ($part in (("$tv").Split(','))) {
+                $s = $part.Trim()
+                if ($s) { [void]$tmp.Add($s) }
+            }
+        }
+        $toolsList = $tmp.ToArray()
+    }
+    $info.ok = $true
+    $info.name = $nameVal
+    $info.description = $descVal
+    $info.model_declared = $modelVal
+    $info.tools_declared = $toolsList
+    return $info
+}
+
+# envelope 用:角色 frontmatter 声明的 model。无角色返回 $null;声明过返回声明值;解析不到返回 'unknown'。
+function Get-CcAgentModelDeclared([hashtable]$Spec) {
+    if (-not $Spec.agent) { return $null }
+    $path = $null
+    if ($Spec.ContainsKey('agent_path') -and $Spec.agent_path) {
+        $path = $Spec.agent_path
+    } else {
+        try {
+            $r = Resolve-CcAgent -Cwd $Spec.cwd -Name $Spec.agent
+            if ($r.found) { $path = $r.path }
+        } catch { }
+    }
+    if (-not $path -or -not (Test-Path -LiteralPath $path)) { return 'unknown' }
+    try {
+        $fm = Get-CcFrontmatter (Read-Utf8File $path)
+        if (-not $fm.ok) { return 'unknown' }
+        $mv = $null
+        if ($fm.fields.ContainsKey('model')) { $mv = $fm.fields['model'] }
+        if ($mv -is [array]) { $mv = $mv[0] }
+        if ($null -ne $mv -and ("$mv").Trim()) { return ("$mv").Trim() }
+        return $null
+    } catch { return 'unknown' }
+}
+
+# agents 命令:只读扫描本机角色清单,不执行角色内容/hooks,不写任何配置。
+# 范围:项目 <Cwd>/.claude/agents、用户 ~/.claude/agents(均递归,子目录映射冒号命名空间)、
+# 用户 ~/.claude/plugins 下的 agents 目录(尽力而为,读不到在 scanned 中标记 unknown)。
+# 重名按作用域优先(project > user > plugin)保留首个并把其余路径记入 conflicts;坏 frontmatter 跳过并记 warnings。
+function Get-CcAgentCatalog {
+    param([string]$Cwd)
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    $scanned = [System.Collections.Generic.List[object]]::new()
+    $candidates = [System.Collections.Generic.List[object]]::new()
+    $rootCwd = $Cwd
+    if (-not $rootCwd) { $rootCwd = (Get-Location).Path }
+    try {
+        if (Test-Path -LiteralPath $rootCwd) {
+            $rootCwd = (Resolve-Path -LiteralPath $rootCwd).Path
+        } else {
+            $warnings.Add("Cwd 不存在,项目角色不可扫描: $Cwd")
+            $rootCwd = [System.IO.Path]::GetFullPath($rootCwd)
+        }
+    } catch { $warnings.Add("Cwd 解析失败: $($_.Exception.Message)") }
+    $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } elseif ($HOME) { $HOME } else { $null }
+
+    $rootSpecs = [System.Collections.Generic.List[object]]::new()
+    [void]$rootSpecs.Add(@{ scope = 'project'; priority = 0; path = (Join-Path $rootCwd '.claude\agents') })
+    if ($userHome) { [void]$rootSpecs.Add(@{ scope = 'user'; priority = 1; path = (Join-Path $userHome '.claude\agents') }) }
+
+    $pluginsRoot = if ($userHome) { Join-Path $userHome '.claude\plugins' } else { $null }
+    $pluginDirs = [System.Collections.Generic.List[string]]::new()
+    $pluginScanFailed = $false
+    if ($pluginsRoot -and (Test-Path -LiteralPath $pluginsRoot)) {
+        try {
+            $foundDirs = @(Get-ChildItem -LiteralPath $pluginsRoot -Directory -Recurse -Filter 'agents' -ErrorAction Stop | Sort-Object -Property FullName)
+            foreach ($d in $foundDirs) { [void]$pluginDirs.Add($d.FullName) }
+        } catch {
+            $pluginScanFailed = $true
+            $warnings.Add("插件角色目录扫描失败 ($pluginsRoot): $($_.Exception.Message)")
+        }
+    }
+    foreach ($pd in $pluginDirs) { [void]$rootSpecs.Add(@{ scope = 'plugin'; priority = 2; path = $pd }) }
+
+    foreach ($root in $rootSpecs) {
+        $rootPath = $root.path
+        $exists = $false
+        if ($rootPath) { $exists = Test-Path -LiteralPath $rootPath }
+        $status = if (-not $rootPath) { 'unknown' } elseif ($exists) { 'ok' } else { 'missing' }
+        $files = @()
+        if ($exists) {
+            try {
+                $files = @(Get-ChildItem -LiteralPath $rootPath -Filter '*.md' -File -Recurse -ErrorAction Stop | Sort-Object -Property FullName)
+            } catch {
+                $warnings.Add("角色目录扫描失败 ($rootPath): $($_.Exception.Message)")
+            }
+        }
+        $scanned.Add([ordered]@{ path = $rootPath; scope = $root.scope; status = $status; count = $files.Count })
+        foreach ($file in $files) {
+            $info = Get-CcAgentFileInfo -FilePath $file.FullName -AgentsRoot $rootPath
+            if (-not $info.ok) {
+                $warnings.Add("坏 frontmatter 已跳过: $($file.FullName) - $($info.error)")
+                continue
+            }
+            $candidates.Add(@{
+                name           = $info.name
+                description    = $info.description
+                path           = $file.FullName
+                scope          = $root.scope
+                priority       = $root.priority
+                model_declared = $info.model_declared
+                tools_declared = @($info.tools_declared)
+                risks          = @(Get-CcAgentRisks $file.FullName)
+            })
+        }
+    }
+    if (-not $pluginsRoot -or -not (Test-Path -LiteralPath $pluginsRoot)) {
+        $scanned.Add([ordered]@{ path = $pluginsRoot; scope = 'plugin'; status = 'unknown'; count = 0 })
+    } elseif ($pluginDirs.Count -eq 0) {
+        $pluginRootStatus = if ($pluginScanFailed) { 'unknown' } else { 'ok' }
+        $scanned.Add([ordered]@{ path = $pluginsRoot; scope = 'plugin'; status = $pluginRootStatus; count = 0 })
+    }
+
+    $winners = [ordered]@{}
+    $conflictsMap = @{}
+    $winnerOrder = [System.Collections.Generic.List[string]]::new()
+    foreach ($cand in $candidates) {
+        $key = $cand.name
+        if (-not $key) { continue }
+        if (-not $winners.Contains($key)) {
+            $winners[$key] = $cand
+            $conflictsMap[$key] = [System.Collections.Generic.List[string]]::new()
+            $winnerOrder.Add($key)
+        } else {
+            $conflictsMap[$key].Add($cand.path)
+        }
+    }
+    $agentsList = [System.Collections.Generic.List[object]]::new()
+    foreach ($key in $winnerOrder) {
+        $w = $winners[$key]
+        $confList = $conflictsMap[$key]
+        $agentsList.Add([ordered]@{
+            name           = $w.name
+            description    = $w.description
+            source         = $w.path
+            scope          = $w.scope
+            model_declared = $w.model_declared
+            tools_declared = @($w.tools_declared)
+            available      = $true
+            conflicts      = @($confList)
+            risks          = @($w.risks)
+            evidence       = $w.path
+        })
+        if ($confList.Count -gt 0) {
+            $warnings.Add("agent '$key' 重名冲突,已按作用域优先保留 $($w.scope): " + ($confList -join '; '))
+        }
+    }
+    return [ordered]@{
+        cc_delegate = '1.0'
+        cwd         = $rootCwd
+        agents      = @($agentsList.ToArray())
+        scanned     = @($scanned.ToArray())
+        warnings    = @($warnings.ToArray())
+    }
 }
 
 function ConvertFrom-CcStdout([string]$Stdout) {
@@ -476,6 +786,31 @@ function Complete-CcTask {
         }
     }
 
+    # --- 审计字段(仅追加,既有字段不动) ---
+    $agentRequested = if ($Spec.agent) { $Spec.agent } else { $null }
+    $agentSource = if ($Spec.ContainsKey('agent_source') -and $Spec.agent_source) { $Spec.agent_source } else { $null }
+    $agentResolved = if ($agentSource -and $agentRequested) { $agentRequested } else { $null }
+    $agentEvidence = if ($agentSource) { 'unverified' } else { 'unknown' }
+    $presetForPolicy = Get-ModePreset $Spec.mode
+    $permEffectiveRaw = if ($Spec.permission_mode) { $Spec.permission_mode } elseif ($presetForPolicy) { $presetForPolicy.permissionMode } else { $null }
+    $permEffective = if ($permEffectiveRaw) { $permEffectiveRaw } else { $null }
+    $effectivePolicy = [ordered]@{
+        mode             = $Spec.mode
+        permission_mode  = $permEffective
+        disallowed_agents = 'Agent,Task'
+        preset_mode      = $Spec.mode
+    }
+    $agentModelDeclared = Get-CcAgentModelDeclared $Spec
+    $subagentSummary = $null
+    if ($parsed -and $parsed.ContainsKey('subagent_stats') -and $parsed['subagent_stats']) {
+        $st = $parsed['subagent_stats']
+        $subagentSummary = [ordered]@{
+            spawned   = Get-CcStatValue $st 'spawned'
+            max_depth = Get-CcStatValue $st 'max_depth'
+            failed    = Get-CcStatValue $st 'failed'
+        }
+    }
+
     $envelope = [ordered]@{
         cc_delegate        = '1.0'
         task_id            = $TaskId
@@ -499,6 +834,13 @@ function Complete-CcTask {
         error              = $errorText
         started_at         = $Spec._started_at
         finished_at        = [DateTimeOffset]::Now.ToString('o')
+        agent_requested          = $agentRequested
+        agent_resolved           = $agentResolved
+        agent_source             = $agentSource
+        agent_evidence           = $agentEvidence
+        effective_policy         = $effectivePolicy
+        agent_model_declared     = $agentModelDeclared
+        subagent_event_summary   = $subagentSummary
     }
 
     # 注册表更新(终态)
@@ -515,8 +857,11 @@ function Complete-CcTask {
         finished_at = $envelope['finished_at']
         tokens      = $tokens
     }
-    # agent 请求值供后续审计字段使用(本任务不改 Complete-CcTask 的 envelope 字段集合)
-    if ($Spec.ContainsKey('agent')) { $reg['agent'] = $Spec.agent }
+    $reg['agent'] = $agentRequested
+    $reg['agent_source'] = $agentSource
+    $reg['agent_resolved'] = $agentResolved
+    $reg['agent_evidence'] = $agentEvidence
+    $reg['agent_model_declared'] = $agentModelDeclared
     Write-Utf8File $regPath ($reg | ConvertTo-Json -Depth 6)
 
     # 诊断日志
@@ -629,6 +974,11 @@ function New-SpecFromParams {
 
 # 顶层兜底:任何未捕获异常都以 config_error envelope 输出,保证调用方总能拿到结构化 JSON
 function New-CcFailureEnvelope([string]$FailTaskId, [string]$Message) {
+    $failAgentRequested = if ($Agent) { $Agent } else { $null }
+    $failPreset = Get-ModePreset $Mode
+    $failPermRaw = if ($PermissionMode) { $PermissionMode } elseif ($failPreset) { $failPreset.permissionMode } else { $null }
+    $failPerm = if ($failPermRaw) { $failPermRaw } else { $null }
+    $failModelDeclared = if ($failAgentRequested) { 'unknown' } else { $null }
     return [ordered]@{
         cc_delegate        = '1.0'
         task_id            = $FailTaskId
@@ -652,6 +1002,13 @@ function New-CcFailureEnvelope([string]$FailTaskId, [string]$Message) {
         error              = $Message
         started_at         = $null
         finished_at        = [DateTimeOffset]::Now.ToString('o')
+        agent_requested          = $failAgentRequested
+        agent_resolved           = $null
+        agent_source             = $null
+        agent_evidence           = 'unknown'
+        effective_policy         = [ordered]@{ mode = $Mode; permission_mode = $failPerm; disallowed_agents = 'Agent,Task'; preset_mode = $Mode }
+        agent_model_declared     = $failModelDeclared
+        subagent_event_summary   = $null
     }
 }
 
@@ -733,10 +1090,23 @@ switch ($Command) {
         $cfg = Read-Utf8File $TasksFile | ConvertFrom-Json -AsHashtable
         $taskList = $cfg['tasks']
         if (-not $taskList) { throw 'tasks.json 缺少 tasks 数组' }
-        if ($cfg.ContainsKey('max_parallel') -and $cfg['max_parallel']) { $MaxParallel = [int]$cfg['max_parallel'] }
-        if ($MaxParallel -lt 1) { $MaxParallel = 1 }
+        $mpRaw = $MaxParallel
+        if ($cfg.ContainsKey('max_parallel') -and $null -ne $cfg['max_parallel']) { $mpRaw = $cfg['max_parallel'] }
+        $mpValid = $true; $mpInt = 0
+        try { $mpInt = [int]$mpRaw } catch { $mpValid = $false }
+        if (-not $mpValid -or $mpInt -lt 1 -or $mpInt -gt 16) {
+            $mpEnvelope = New-CcFailureEnvelope -FailTaskId $TaskId -Message "max_parallel 越界或非法: $mpRaw,必须在 1..16 范围内,拒绝启动批次"
+            $mpJson = $mpEnvelope | ConvertTo-Json -Depth 8
+            if ($OutFile) { Write-Utf8File $OutFile $mpJson }
+            [Console]::Out.WriteLine($mpJson)
+            exit 23
+        }
+        $MaxParallel = $mpInt
 
         # 构建任务规格
+        # 启动前预检:批次内显式 task_id / worktree 名称重复的任务标记为 config_error(其余继续),不静默改名/截断
+        $seenTaskIds = @{}
+        $seenWorktrees = @{}
         $queue = [System.Collections.Generic.Queue[hashtable]]::new()
         foreach ($t in $taskList) {
             $spec = @{
@@ -759,6 +1129,17 @@ switch ($Command) {
                 disallowed_tools = $t['disallowed_tools']
                 permission_mode  = $t['permission_mode']
             }
+            $dupReasons = @()
+            $explicitId = if ($t['id']) { [string]$t['id'] } else { $null }
+            if ($explicitId) {
+                if ($seenTaskIds.ContainsKey($explicitId)) { $dupReasons += "批次内重复 task_id '$explicitId',拒绝启动该任务" } else { $seenTaskIds[$explicitId] = $true }
+            }
+            $wtNameForDup = if ($t['worktree']) { [string]$t['worktree'] } else { $null }
+            if ($wtNameForDup) {
+                $wtKey = $wtNameForDup.ToLowerInvariant()
+                if ($seenWorktrees.ContainsKey($wtKey)) { $dupReasons += "批次内重复 worktree 名称 '$wtNameForDup',拒绝启动该任务" } else { $seenWorktrees[$wtKey] = $true }
+            }
+            $spec['_config_error'] = if ($dupReasons.Count -gt 0) { $dupReasons -join '; ' } else { $null }
             $queue.Enqueue($spec)
         }
 
@@ -769,11 +1150,19 @@ switch ($Command) {
         while ($queue.Count -gt 0 -or $active.Count -gt 0) {
             while ($queue.Count -gt 0 -and $active.Count -lt $MaxParallel) {
                 $spec = $queue.Dequeue()
-                $taskId = if ($spec.task_id) { $spec.task_id } else { New-TaskId }
-                if ($taskIdSet.ContainsKey($taskId)) { $taskId = New-TaskId }
+                if (-not $spec._started_at) { $spec._started_at = [DateTimeOffset]::Now.ToString('o') }
+                if ($spec.task_id) {
+                    $taskId = $spec.task_id
+                } else {
+                    do { $taskId = New-TaskId } while ($taskIdSet.ContainsKey($taskId))
+                }
                 $taskIdSet[$taskId] = $true
                 $spec.task_id = $taskId
                 Remove-Item (Join-Path $script:RegistryDir "$taskId.cancel") -ErrorAction SilentlyContinue
+                if ($spec._config_error) {
+                    $results.Add((Complete-CcTask -Spec $spec -TaskId $taskId -Run @{ stdout = ''; stderr = ''; timedOut = $false; cancelled = $false; exitCode = -1 } -WtInfo $null -ErrorMessage $spec._config_error))
+                    continue
+                }
                 $setupError = $null
                 try {
                     if (-not $spec.cwd) { $spec.cwd = (Get-Location).Path }
@@ -858,6 +1247,15 @@ switch ($Command) {
         if ($summary.failed -gt 0) { exit 22 } else { exit 0 }
     }
 
+    'agents' {
+        $catalogCwd = if ($Cwd) { $Cwd } else { (Get-Location).Path }
+        $catalog = Get-CcAgentCatalog -Cwd $catalogCwd
+        $json = $catalog | ConvertTo-Json -Depth 8
+        if ($OutFile) { Write-Utf8File $OutFile $json }
+        [Console]::Out.WriteLine($json)
+        exit 0
+    }
+
     'status' {
         $items = @()
         foreach ($f in Get-ChildItem $script:RegistryDir -Filter '*.json' -ErrorAction SilentlyContinue) {
@@ -876,6 +1274,7 @@ switch ($Command) {
                 session_id = $_['session_id']
                 mode       = $_['mode']
                 started_at = $_['started_at']
+                agent      = $_['agent']
             }
         }
         $json = @($list) | ConvertTo-Json -Depth 4
