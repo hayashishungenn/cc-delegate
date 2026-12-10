@@ -501,6 +501,60 @@ try {
         return "statuses=$($statuses -join ',')"
     }
 
+    Invoke-TestCase -Name 'batch 16 路 mock 全量完成' -Body {
+        $promptSlash = $promptFile -replace '\\', '/'
+        $projSlash = $plainProject -replace '\\', '/'
+        $expectIds = @(1..16 | ForEach-Object { 'batch16-{0:D2}' -f $_ })
+        $tasks = @($expectIds | ForEach-Object { @{ id = $_; mode = 'review'; prompt_file = $promptSlash; cwd = $projSlash; timeout_sec = 30 } })
+        $tasksFile = Join-Path $script:TempRoot 'batch-16.json'
+        $outFile = Join-Path $script:TempRoot 'batch-16-out.json'
+        $cfg = @{ max_parallel = 16; tasks = $tasks }
+        Write-Utf8 $tasksFile ($cfg | ConvertTo-Json -Depth 6)
+        Reset-FakeArgs
+        $r = Invoke-CcDelegate -Arguments @('batch', '-TasksFile', $tasksFile, '-OutFile', $outFile, '-StateDir', $script:TempState) -UserProfileDir $script:TempHome -WorkingDirectory $script:TempRoot
+        $parsed = ConvertTo-ParsedJson $r.Stdout
+        if ($null -eq $parsed -and (Test-Path $outFile)) { $parsed = ConvertTo-ParsedJson ([System.IO.File]::ReadAllText($outFile, $script:Utf8NoBom)) }
+        Assert-True ($null -ne $parsed) "batch stdout 非法 JSON。exit=$($r.ExitCode) stderr=$($r.Stderr)"
+        $results = Get-ArrayItems (Get-PropCi $parsed @('results'))
+        Assert-True ($results.Count -eq 16) "期望 16 条结果，实际 $($results.Count): $(Get-Stringify $results)"
+        $actualIds = @($results | ForEach-Object { [string](Get-PropCi $_ @('task_id')) })
+        Assert-True (@($actualIds | Sort-Object -Unique).Count -eq 16) "task_id 应无重复（唯一数=$(@($actualIds | Sort-Object -Unique).Count)），实际: $($actualIds -join ',')"
+        foreach ($expectId in $expectIds) {
+            Assert-True ($actualIds -contains $expectId) "结果缺少任务 $expectId，实际 ids: $($actualIds -join ',')"
+        }
+        Assert-True (@($actualIds | Where-Object { $expectIds -notcontains $_ }).Count -eq 0) "结果含未知 task_id，实际: $($actualIds -join ',')"
+        $nonOk = @($results | Where-Object { [string](Get-PropCi $_ @('status')) -ne 'ok' })
+        Assert-True ($nonOk.Count -eq 0) "期望 16 条全部 ok，非 ok 条目: $(Get-Stringify $nonOk)"
+        return '16/16 ok，task_id 齐全一一对应且无重复'
+    }
+
+    Invoke-TestCase -Name 'batch 动态补位(20 任务/16 并发)' -Body {
+        $promptSlash = $promptFile -replace '\\', '/'
+        $projSlash = $plainProject -replace '\\', '/'
+        $expectIds = @(1..20 | ForEach-Object { 'batch20-{0:D2}' -f $_ })
+        $tasks = @($expectIds | ForEach-Object { @{ id = $_; mode = 'review'; prompt_file = $promptSlash; cwd = $projSlash; timeout_sec = 30 } })
+        $tasksFile = Join-Path $script:TempRoot 'batch-20.json'
+        $outFile = Join-Path $script:TempRoot 'batch-20-out.json'
+        $cfg = @{ max_parallel = 16; tasks = $tasks }
+        Write-Utf8 $tasksFile ($cfg | ConvertTo-Json -Depth 6)
+        Reset-FakeArgs
+        $r = Invoke-CcDelegate -Arguments @('batch', '-TasksFile', $tasksFile, '-OutFile', $outFile, '-StateDir', $script:TempState) -UserProfileDir $script:TempHome -WorkingDirectory $script:TempRoot
+        $parsed = ConvertTo-ParsedJson $r.Stdout
+        if ($null -eq $parsed -and (Test-Path $outFile)) { $parsed = ConvertTo-ParsedJson ([System.IO.File]::ReadAllText($outFile, $script:Utf8NoBom)) }
+        Assert-True ($null -ne $parsed) "batch stdout 非法 JSON。exit=$($r.ExitCode) stderr=$($r.Stderr)"
+        $results = Get-ArrayItems (Get-PropCi $parsed @('results'))
+        Assert-True ($results.Count -eq 20) "期望 20 条结果，实际 $($results.Count): $(Get-Stringify $results)"
+        $actualIds = @($results | ForEach-Object { [string](Get-PropCi $_ @('task_id')) })
+        Assert-True (@($actualIds | Sort-Object -Unique).Count -eq 20) "task_id 应无重复（唯一数=$(@($actualIds | Sort-Object -Unique).Count)），实际: $($actualIds -join ',')"
+        foreach ($expectId in $expectIds) {
+            Assert-True ($actualIds -contains $expectId) "队列补位后结果缺少任务 $expectId，实际 ids: $($actualIds -join ',')"
+        }
+        Assert-True (@($actualIds | Where-Object { $expectIds -notcontains $_ }).Count -eq 0) "结果含未知 task_id，实际: $($actualIds -join ',')"
+        $nonOk = @($results | Where-Object { [string](Get-PropCi $_ @('status')) -ne 'ok' })
+        Assert-True ($nonOk.Count -eq 0) "期望 20 条全部 ok，非 ok 条目: $(Get-Stringify $nonOk)"
+        return '20/20 ok，动态补位无丢失、无重复'
+    }
+
     Invoke-TestCase -Name 'agents 含中文/坏frontmatter/重名 输出JSON且warnings/conflicts存在' -Body {
         $info = New-TestProject -Name 'agents-mixed' -AllProjectAgents -UserAgents @('dup.md')
         $r = Invoke-CcDelegate -Arguments @('agents', '-Cwd', $info.Project, '-StateDir', $script:TempState) -UserProfileDir $info.UserProfile -WorkingDirectory $info.Project
@@ -600,7 +654,13 @@ try {
     if ($fakeSource -match 'CC_DELEGATE_FAKE_SLEEP_MS') {
         Invoke-TestCase -Name 'run 超时路径（假CLI支持睡眠环境变量）' -Body {
             Reset-FakeArgs
-            $r = Invoke-CcDelegate -Arguments (New-RunArguments -Project $plainProject -PromptFile $promptFile -Agent $null -TimeoutSec 2) -UserProfileDir $script:TempHome -WorkingDirectory $script:TempRoot
+            $prevSleep = $env:CC_DELEGATE_FAKE_SLEEP_MS
+            try {
+                $env:CC_DELEGATE_FAKE_SLEEP_MS = '30000'
+                $r = Invoke-CcDelegate -Arguments (New-RunArguments -Project $plainProject -PromptFile $promptFile -Agent $null -TimeoutSec 2) -UserProfileDir $script:TempHome -WorkingDirectory $script:TempRoot
+            } finally {
+                $env:CC_DELEGATE_FAKE_SLEEP_MS = $prevSleep
+            }
             $parsed = ConvertTo-ParsedJson $r.Stdout
             Assert-True ($null -ne $parsed) "期望 timeout JSON，stdout 非法。exit=$($r.ExitCode)"
             $status = [string](Get-PropCi $parsed @('status'))
