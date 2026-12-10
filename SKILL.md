@@ -36,11 +36,33 @@ pwsh .../cc-delegate.ps1 doctor
 
 ### 先发现角色,再派发(主代理自动匹配)
 
-每个项目首次派发前,ZCode 先用角色发现命令(`agents`,Phase 1 交付;本分支脚本的最小解析仅覆盖项目 `.claude/agents/` 与用户 `~/.claude/agents/`,冒号命名空间映射到子目录)获取该 `Cwd` 下可用角色清单,再依据任务类型、角色描述、声明的权限与模型、可写范围、任务间依赖选择角色。选择由 ZCode 主代理直接完成,不引入第二次模型调用做分类,不内置第三方固定角色名单。
+每个项目首次派发前,ZCode 先用角色发现命令(`agents`)获取该 `Cwd` 下可用角色清单,再依据任务类型、角色描述、声明的权限与模型、可写范围、任务间依赖选择角色。选择由 ZCode 主代理直接完成,不引入第二次模型调用做分类,不内置第三方固定角色名单。
 
 生成任务清单时,每条任务写明 `agent`、选择理由、输入、输出路径与验收条件。优先专用角色;无合适角色时明确记录缺失,由 ZCode 选择普通会话(不写 `agent`)继续。显式指定角色派发失败(未知、重名冲突、危险配置)返回 `config_error`,不得回退普通会话或改用其他角色重派。
 
 主会话角色(`--agent`,决定本次 CLI 会话的系统提示、工具与权限)与 CC 内部 Agent 调用是两件事:指定 `--agent` 只决定启动哪种角色的独立会话,不等于该会话内部能再启动子智能体;禁止递归委派的守卫同样适用。
+
+#### agents:发现角色清单
+
+```bash
+pwsh .../cc-delegate.ps1 agents -Cwd C:/repo
+```
+
+- 纯只读:不启动 `claude -p`、不发起 API 调用、不执行角色正文/hooks/安装器、不写 `~/.claude` 或任何配置;无持久缓存。
+- 输出单个 JSON:`agents[]`(每项含 `name`(frontmatter 身份,非文件名)、`description`、`source`(project/user/plugin)、`scope`、`model_declared`、`tools_declared`、`available`、该条目的 `conflicts`(同名被遮蔽定义)、`risks`(如 `permission_mode_bypass`/`hooks_present`/`mcp_servers_present`/`tools_include_agent`/`model_hardcoded`)、`evidence`(形如 `file:<绝对路径>`))、`warnings[]`(坏 frontmatter、缺 `name`、无权限、编码异常,每项含 path 与 reason)、`scanned`(project/user/plugin/builtin 扫描域状态 `ok`/`missing`/`unreadable`/`unknown`)和实际生效的 `cwd`。
+- 优先级(高→低):项目 `.claude/agents` > 用户 `~/.claude/agents` > 插件(尽力而为);重名时胜出定义进 `agents[]`,被遮蔽定义只出现在其 `conflicts` 里。插件命名空间名原样保留(如 `my-plugin:review:security`)。
+- 插件/内置角色无法可靠枚举时,`scanned.plugin` / `scanned.builtin` 为 `unknown`,不得用空清单冒充完整枚举;未声明/不可确认的属性为 `null`(unknown),不猜测继承结果。
+- 空目录输出 `agents: []`;坏文件只记 warning 并跳过该文件,不中断扫描。
+- 派发前的角色名仍以 `run -Agent` / `batch` 启动校验为准:冒号命名空间段映射子目录(如 `ns:foo` → `.claude/agents/ns/foo.md`),`agents` 清单只提供候选,不替代启动校验。
+
+#### 派发流程(每批任务固定动作)
+
+1. `doctor` 确认环境(Claude 路径、版本、登录态、默认模型)。
+2. `agents -Cwd <工作目录>` 获取角色清单;记录 warnings/conflicts,坏文件与重名先处理再选角。
+3. 按任务类型、角色描述、声明权限/模型、可写范围、任务依赖选角;每条任务写明 `agent`(或明确不用角色)、选择理由、输入、输出路径、验收条件。
+4. 无合适角色时记录缺失并走普通会话;显式指定后校验失败(`config_error`)不回退、不换角重派,先修正清单。
+5. 单任务用 `run -Agent`,多任务用 `batch`(`tasks[].agent` 可逐条不同);并行写任务各带独立 `worktree`;`max_parallel` 合法范围 1..16,默认 4,大于 16 返回 `config_error` 且不启动(16 路真实 API 未验证,只按配置上限理解)。
+6. 回收 envelope 后逐项核对审计字段与实际模型(见验收清单),再做 diff/结果验收与提交;429/503 不自动重放可能已写文件的任务。
 
 ### run:单任务执行
 
@@ -68,13 +90,18 @@ pwsh .../cc-delegate.ps1 run -Mode review -PromptFile task.md -Cwd C:/repo -Time
 
 > 时长提示:ZCode 的 Bash 工具前台单次上限 600 秒。预计超过 10 分钟的任务用后台方式跑 `run`/`batch`,配 `status` 轮询;或拆成多个子任务分批派发。
 
-| 模式 | 文件写入 | 允许的 Bash | 典型用途 |
-|---|---|---|---|
-| `review` | 禁 | git 只读 | 代码审查 |
-| `arch` | 禁 | git 只读 | 架构分析 |
-| `debug` | 禁 | git 只读 + 测试运行器 | Bug 排查(可跑复现,不改文件) |
-| `modify` | 允(acceptEdits) | git 只读 | 代码修改(提交由 ZCode 做) |
-| `test` | 允(acceptEdits) | git 只读 + 测试运行器 | 测试任务 |
+| 模式 | 文件写入 | 嵌套 Agent | 允许的 Bash(PowerShell 白名单) | 典型用途 |
+|---|---|---|---|---|
+| `review` | 禁 | 禁用 `Agent`、`Task` | Bash git 只读;PowerShell 工具仅只读 git 与只读读取命令(如 `PowerShell(Get-Content:*)`),无 `PowerShell(pwsh:*)` | 代码审查 |
+| `arch` | 禁 | 禁用 `Agent`、`Task` | 同 review | 架构分析 |
+| `debug` | 禁 | 禁用 `Agent`、`Task` | 上述只读集 + 列明测试运行器(含 `Bash(pwsh -File:*)` 与 PowerShell 工具测试命令模式) | Bug 排查(可跑复现,不改文件) |
+| `modify` | 允(acceptEdits) | 禁用 `Agent`、`Task` | Bash git 只读;PowerShell 工具仅只读 git 与只读读取命令 | 代码修改(提交由 ZCode 做) |
+| `test` | 允(acceptEdits) | 禁用 `Agent`、`Task` | 只读集 + 列明测试运行器(同 debug) | 测试任务 |
+
+两点全模式约束:
+
+- **嵌套 Agent 默认禁用**:五种模式的禁用工具都含原生 `Agent` 与旧别名 `Task`,委派会话不得再启动二级子智能体。这与 `CC_DELEGATE_ACTIVE=1` 拒绝再次调用本脚本的守卫是两层防护:前者管 CC 内部 Agent 工具,后者管 cc-delegate 脚本本身。主会话 `--agent` 只决定本次会话角色,不解除嵌套禁用。
+- **PowerShell 只窄放行**:`Bash` 与 `PowerShell` 是两个不同的 shell 工具名,Bash 规则覆盖不到 PowerShell 工具,白名单须分别列明。`review`/`arch`/`modify` 的 PowerShell 工具条目仅只读 git(`PowerShell(git log:*)` 等)与只读读取命令(`PowerShell(Get-Content:*)`、`PowerShell(Get-ChildItem:*)`、`PowerShell(Test-Path:*)`、`PowerShell(Select-String:*)` 等),不含 `PowerShell(pwsh:*)`;`debug`/`test` 在只读集之上另加列明的测试运行器(Bash 侧 `Bash(pwsh -File:*)` 等,PowerShell 工具侧测试命令模式)。任何模式都不放行无限制的 `Bash(pwsh:*)`、`Bash(powershell:*)`、`Bash(*)` 或 `PowerShell(*)`。角色配置不得借此扩大模式约束;`allowedTools` 是预授权规则,不等同于工具不可见,实际把关仍在 CC 权限系统,`permission_denials` 会记录越界调用。
 
 ### resume:会话恢复
 
@@ -105,6 +132,8 @@ pwsh .../cc-delegate.ps1 batch -TasksFile tasks.json -OutFile results.json
 ```
 
 进程级并行,每个任务独立 PID、独立超时/取消/日志。**并行代码修改必须各带独立 `worktree`**,避免文件冲突;只读任务可共享目录。每条任务可单独带 `agent` 字段(同一批可混用不同角色);不带 `agent` 的任务保持旧版普通会话行为,旧 `tasks.json` 无需改动即可继续跑。`agent_reason`/`output`/`acceptance` 是给 ZCode 的任务清单约定字段,脚本不消费,供验收时核对。
+
+并发与冲突规则:`max_parallel` 合法范围 1..16,默认 4;大于 16 返回 `config_error` 且不启动任何任务。重复任务 ID、重复 `worktree` 名由冲突校验拦截(`config_error`),不靠启动先后碰运气。16 路是配置上限,真实 API 未验证(既有真实并行证据为 2 路),不得把 mock 结果称为 16 路容量证明。429/503 只记录原因:确认未产生副作用的请求才允许有界处理,可能已写文件的任务不自动重放、不换模型绕过限额,先核对会话与 worktree 状态再决定 resume 或重派。
 
 ### status / cancel
 
@@ -142,11 +171,19 @@ stdout 输出单个 JSON(envelope):
   "tokens": {"input": 21673, "output": 119, "cache_read": 768, "cache_creation": 0},
   "total_cost_usd": 0.111724,
   "permission_denials": [],
+  "agent_requested": "probe-reviewer",
+  "agent_resolved": "probe-reviewer",
+  "agent_source": "project",
+  "agent_evidence": "unverified",
+  "effective_policy": {"mode": "modify", "permission_mode": "acceptEdits", "disallowed_agents": "Agent,Task", "preset_mode": "modify"},
   "worktree": {"name": "fix-add", "branch": "cc-delegate/fix-add", "path": "..."},
   "error": null
 }
 ```
 
+- `agent_requested` 为调用方请求的角色(未指定时为空);`agent_resolved` / `agent_source` 为启动前解析结果(解析出的角色名与来源作用域 project/user/plugin)。未知/冲突角色在启动前 `config_error`,不会产生普通会话结果冒充已派发角色。
+- `agent_evidence` 为实际角色证据状态:角色已从定义文件解析并启动时为 `unverified`(未经行为验证),未请求或无法确认时为 `unknown`。原生 result JSON 无 agent 身份字段,`--agent` 请求值、角色自述、`modelUsage` 都不能证明子智能体实际被调用,不编造实际角色。嵌套是否真实发生看原生 `subagent_stats`(封装为 `subagent_event_summary`;被禁用时应为 0,结果文本声称已回复也不作数)。
+- `effective_policy` 汇总本次实际生效策略(`mode`、`permission_mode`、`disallowed_agents`、`preset_mode`),验收时据此核对角色配置没有扩大模式约束。
 - `models` 来自 `modelUsage` 的 key,用于核对实际模型与约定一致(防静默换模型)。
 - `permission_denials` 列出被权限系统拒绝的工具调用——若任务"没做完"先查这里。
 - `usage` / `model_usage` 为原始用量明细。Token 用量为客户端估算值,与账单可能有出入。
@@ -155,10 +192,12 @@ stdout 输出单个 JSON(envelope):
 ## 验收清单(ZCode 侧)
 
 1. `status` 为 `ok` 才算完成;`timeout`/`cancelled` 用 `resume` 续跑或缩小任务重派。
-2. `permission_denials` 非空时判断是否影响任务完整性。
-3. 代码修改任务:在 worktree 分支上 `git diff` 验收,通过后 merge 回主分支并提交,再 `worktree remove`。
-4. `models` 与约定模型不符时停下询问用户,不自行重派。
-5. 出现 `api_error` 且信息含 "not one of the models ticked ..." 时,是 API 代理/网关侧模型未启用,报告用户处理,不要换模型重试。
+2. 核对角色审计字段:`agent_requested` 与任务清单中的 `agent` 一致;`agent_resolved` 的角色与来源与 `agents` 发现结果一致;`effective_policy` 与任务模式约束一致(角色配置没有扩大写入/工具范围,`allow_unsafe_agent` 只有显式授权才为真)。任一不符按失败处理,停下核对原因,不直接重派碰运气。
+3. 核对 agent 证据状态:`agent_evidence` 为 `unknown` 时,只能确认请求与派发参数,不能声称该角色或其内部子智能体实际运行过;嵌套调用只认 `subagent_stats.spawned`/`by_type`(默认禁用下应为 0,`permission_denials` 中出现 `Agent`/`Task` 被拒属于预期阻断),不认 result 文本自述。需要实际模型证据时看 `models`/`model_usage`,不看角色自述。
+4. 核对实际模型:`models`/`model_usage` 与约定模型或继承的 CC 默认模型不符时停下询问用户,不自行换模型重派,也不把结果当作目标模型产出验收。
+5. `permission_denials` 非空时判断是否影响任务完整性。
+6. 代码修改任务:在 worktree 分支上 `git diff` 验收,通过后 merge 回主分支并提交,再 `worktree remove`。
+7. 出现 `api_error` 且信息含 "not one of the models ticked ..." 时,是 API 代理/网关侧模型未启用,报告用户处理,不要换模型重试。429/503 同理:先记录原因并核对副作用,可能已写文件的任务不自动重放。
 
 ## 状态与日志
 
