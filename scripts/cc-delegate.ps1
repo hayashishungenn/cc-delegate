@@ -27,6 +27,8 @@ param(
     [string]$SessionId,
     [string]$Resume,
     [string]$Model,
+    [string]$Agent,
+    [switch]$AllowUnsafeAgent,
     [string]$Worktree,
     [string]$TaskId,
     [string]$TasksFile,
@@ -131,6 +133,120 @@ function Get-ExtraTools([string]$Csv) {
     return @($Csv.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 }
 
+# ---------- 角色(Agent)解析与校验 ----------
+# 名称安全校验:拒绝路径分隔符、上级引用、空白、绝对路径与选项注入。
+# 冒号作为命名空间分隔符:映射为子目录,如 ns:foo -> agents/ns/foo.md。
+function Test-CcAgentName([string]$Name) {
+    if ([string]::IsNullOrWhiteSpace($Name)) { return 'agent 名称为空' }
+    if ($Name.Length -gt 256) { return "agent 名称过长: $Name" }
+    if ($Name -match '\s') { return "agent 名称包含空白字符,拒绝: $Name" }
+    if ($Name.Contains('/') -or $Name.Contains('\')) { return "agent 名称包含路径分隔符,拒绝: $Name" }
+    if ($Name.Contains('..')) { return "agent 名称包含上级引用,拒绝: $Name" }
+    if ($Name.StartsWith('-')) { return "agent 名称不得以 - 开头,拒绝: $Name" }
+    foreach ($seg in $Name.Split(':')) {
+        if (-not $seg) { return "agent 名称命名空间段为空,拒绝: $Name" }
+        if ($seg -match '^\.+$') { return "agent 名称命名空间段非法,拒绝: $Name" }
+        if ($seg -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { return "agent 名称段非法: $seg" }
+    }
+    return $null
+}
+
+function Get-CcAgentRisks([string]$Path) {
+    $risks = @()
+    try {
+        $lines = (Read-Utf8File $Path) -split "`r?`n"
+    } catch {
+        return @("无法读取角色文件: $($_.Exception.Message)")
+    }
+    $inFrontmatter = $false
+    $seenDelimiter = 0
+    foreach ($line in $lines) {
+        if ($line.Trim() -eq '---') {
+            $seenDelimiter++
+            if ($seenDelimiter -eq 1) { $inFrontmatter = $true; continue }
+            if ($seenDelimiter -ge 2) { break }
+        }
+        if (-not $inFrontmatter) { continue }
+        if ($line -match 'permissionMode' -and $line -match 'bypassPermissions') {
+            $risks += 'permissionMode: bypassPermissions'
+        }
+        if ($line -match '^\s*hooks\s*:') { $risks += 'frontmatter 声明 hooks' }
+        if ($line -match '^\s*mcpServers\s*:') { $risks += 'frontmatter 声明 mcpServers' }
+    }
+    return $risks
+}
+
+# 最小角色解析:仅查项目 .claude/agents 与用户 ~/.claude/agents(冒号命名空间映射到子目录)。
+# 返回 {found, source, path, conflicts, risks, error, name};非法/未知/冲突时 error 非空。
+function Resolve-CcAgent {
+    param([string]$Cwd, [string]$Name)
+    $result = @{ found = $false; source = $null; path = $null; conflicts = @(); risks = @(); error = $null; name = $Name }
+    $nameError = Test-CcAgentName $Name
+    if ($nameError) { $result.error = $nameError; return $result }
+    $segments = @($Name.Split(':'))
+    $segments[$segments.Count - 1] = $segments[$segments.Count - 1] + '.md'
+    $rel = $segments -join [System.IO.Path]::DirectorySeparatorChar
+    $candidates = @(
+        @{ source = 'project'; path = (Join-Path $Cwd ".claude\agents\$rel") },
+        @{ source = 'user';    path = (Join-Path $env:USERPROFILE ".claude\agents\$rel") }
+    )
+    $found = @($candidates | Where-Object { Test-Path -LiteralPath $_.path })
+    # 同一物理文件(两根目录相同)不算冲突
+    $distinctPaths = @($found | ForEach-Object { (Resolve-Path -LiteralPath $_.path).Path.ToLowerInvariant() } | Select-Object -Unique)
+    if ($found.Count -gt 1 -and $distinctPaths.Count -gt 1) {
+        $result.conflicts = @($found | ForEach-Object { $_.path })
+        $result.error = "agent '$Name' 重名冲突(project 与 user 作用域同时存在),拒绝派发: " + ($result.conflicts -join '; ')
+        return $result
+    }
+    if ($found.Count -eq 0) {
+        $result.error = "未知 agent '$Name':在 $Cwd\.claude\agents 与 $env:USERPROFILE\.claude\agents 均未找到,请先用 agents 发现命令确认角色清单"
+        return $result
+    }
+    $result.found = $true
+    $result.source = $found[0].source
+    $result.path = $found[0].path
+    $result.risks = @(Get-CcAgentRisks $found[0].path)
+    return $result
+}
+
+# 派发前校验:返回 config_error 文案(或 $null 表示通过)。通过时把解析结果写入 Spec。
+function Get-CcAgentValidationError([hashtable]$Spec) {
+    if (-not $Spec.agent) { return $null }
+    $resolved = Resolve-CcAgent -Cwd $Spec.cwd -Name $Spec.agent
+    if ($resolved.error) { return $resolved.error }
+    if ($resolved.risks.Count -gt 0 -and -not $Spec.allow_unsafe_agent) {
+        return "agent '$($Spec.agent)' 含危险配置(源: $($resolved.source) $($resolved.path)),拒绝派发: " + ($resolved.risks -join '; ') + '。如确需使用,请显式传 -AllowUnsafeAgent'
+    }
+    $Spec.agent_source = $resolved.source
+    $Spec.agent_path = $resolved.path
+    $Spec.agent_risks = @($resolved.risks)
+    return $null
+}
+
+# resume 角色规则:已记录角色必须保持一致;未记录的旧会话不得凭空引入角色。
+# 返回 config_error 文案(或 $null 表示通过)。
+function Get-CcResumeAgentError([hashtable]$Spec) {
+    if (-not $Spec.resume) { return $null }
+    $recorded = $null
+    foreach ($f in Get-ChildItem $script:RegistryDir -Filter '*.json' -ErrorAction SilentlyContinue) {
+        try { $entry = Read-Utf8File $f.FullName | ConvertFrom-Json -AsHashtable } catch { continue }
+        if ($entry['session_id'] -eq $Spec.resume -and $entry['agent']) { $recorded = $entry['agent']; break }
+    }
+    if ($recorded) {
+        if ($Spec.agent -and ($Spec.agent -ne $recorded)) {
+            return "resume 角色冲突:会话已记录角色 '$recorded',-Agent '$($Spec.agent)' 不一致,拒绝更换角色"
+        }
+        # 未传 -Agent 时沿用已记录角色,保证续跑不悄悄换角色
+        $Spec.agent = $recorded
+        return $null
+    }
+    if ($Spec.agent) {
+        return "resume 旧会话未记录角色,不得凭空引入角色 '$($Spec.agent)',拒绝派发"
+    }
+    [Console]::Error.WriteLine("cc-delegate: resume 会话 $($Spec.resume) 未记录角色,本次不引入角色,按普通会话续跑")
+    return $null
+}
+
 function ConvertFrom-CcStdout([string]$Stdout) {
     $lines = ($Stdout -split "`r?`n")
     for ($i = $lines.Count - 1; $i -ge 0; $i--) {
@@ -204,6 +320,10 @@ function Start-CcTaskProcess([hashtable]$Spec) {
     # 模型继承:仅当显式指定才传 --model(禁止静默切换)
     if ($Spec.model) {
         $argList.Add('--model'); $argList.Add($Spec.model)
+    }
+    # 角色派发:仅当显式指定(或 resume 沿用已记录角色)才传 --agent;无角色时不传,行为与旧版一致
+    if ($Spec.agent) {
+        $argList.Add('--agent'); $argList.Add($Spec.agent)
     }
     $perm = if ($Spec.permission_mode) { $Spec.permission_mode } else { $preset.permissionMode }
     if ($perm) {
@@ -395,6 +515,8 @@ function Complete-CcTask {
         finished_at = $envelope['finished_at']
         tokens      = $tokens
     }
+    # agent 请求值供后续审计字段使用(本任务不改 Complete-CcTask 的 envelope 字段集合)
+    if ($Spec.ContainsKey('agent')) { $reg['agent'] = $Spec.agent }
     Write-Utf8File $regPath ($reg | ConvertTo-Json -Depth 6)
 
     # 诊断日志
@@ -443,11 +565,20 @@ function Invoke-CcTask {
         $wtError = $_.Exception.Message
     }
 
-    # 注册表先写 running(含 PID,供 cancel/status 查用)
+    # 派发前校验:resume 角色规则 + 角色存在/冲突/危险配置,失败直接 config_error,禁止默默回退
+    $agentError = (Get-CcResumeAgentError $Spec)
+    if (-not $agentError) { $agentError = (Get-CcAgentValidationError $Spec) }
+    if ($agentError) {
+        $envelope = Complete-CcTask -Spec $Spec -TaskId $taskId -Run @{ stdout = ''; stderr = ''; timedOut = $false; cancelled = $false; exitCode = -1 } -WtInfo $null -ErrorMessage $agentError
+        return $envelope
+    }
+
+    # 注册表先写 running(含 PID,供 cancel/status 查用);agent 为并行审计任务预留
     $regPath = Join-Path $script:RegistryDir "$taskId.json"
     Write-Utf8File $regPath (@{
         task_id = $taskId; status = 'running'; mode = $Spec.mode; cwd = $Spec.cwd
         worktree = $wtInfo; timeout_sec = $Spec.timeout_sec; started_at = $Spec._started_at; pid = $null
+        agent = $Spec.agent
     } | ConvertTo-Json -Depth 6)
 
     if ($wtError) {
@@ -482,6 +613,8 @@ function New-SpecFromParams {
         session_id       = $SessionId
         resume           = $Resume
         model            = $Model
+        agent            = $Agent
+        allow_unsafe_agent = [bool]$AllowUnsafeAgent
         worktree         = $Worktree
         task_id          = $TaskId
         max_budget_usd   = $MaxBudgetUsd
@@ -614,6 +747,8 @@ switch ($Command) {
                 timeout_sec      = if ($t['timeout_sec']) { [int]$t['timeout_sec'] } else { $TimeoutSec }
                 session_id       = $t['session_id']
                 model            = if ($t['model']) { $t['model'] } else { $Model }
+                agent            = if ($t['agent']) { $t['agent'] } else { $Agent }
+                allow_unsafe_agent = if ($t.ContainsKey('allow_unsafe_agent') -and $null -ne $t['allow_unsafe_agent']) { [bool]$t['allow_unsafe_agent'] } else { [bool]$AllowUnsafeAgent }
                 worktree         = $t['worktree']
                 worktree_branch  = $t['worktree_branch']
                 task_id          = if ($t['id']) { $t['id'] } else { $null }
@@ -650,6 +785,13 @@ switch ($Command) {
                     continue
                 }
 
+                $agentError = (Get-CcResumeAgentError $spec)
+                if (-not $agentError) { $agentError = (Get-CcAgentValidationError $spec) }
+                if ($agentError) {
+                    $results.Add((Complete-CcTask -Spec $spec -TaskId $taskId -Run @{ stdout = ''; stderr = ''; timedOut = $false; cancelled = $false; exitCode = -1 } -WtInfo $null -ErrorMessage $agentError))
+                    continue
+                }
+
                 $wtInfo = $null
                 $wtError = $null
                 try {
@@ -670,7 +812,7 @@ switch ($Command) {
                     Write-Utf8File (Join-Path $script:RegistryDir "$taskId.json") (@{
                         task_id = $taskId; status = 'running'; mode = $spec.mode; cwd = $spec.cwd
                         worktree = $wtInfo; timeout_sec = $spec.timeout_sec; started_at = $spec._started_at
-                        pid = $ctx.proc.Id; session_id = $spec.session_id
+                        pid = $ctx.proc.Id; session_id = $spec.session_id; agent = $spec.agent
                     } | ConvertTo-Json -Depth 6)
                     $active.Add(@{ spec = $spec; ctx = $ctx; wt = $wtInfo })
                 } catch {

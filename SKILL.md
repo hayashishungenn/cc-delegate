@@ -34,6 +34,14 @@ pwsh .../cc-delegate.ps1 doctor
 
 输出 JSON:claude 路径、版本、settings 中的默认模型、登录状态、状态目录。委派前先跑一次确认环境。
 
+### 先发现角色,再派发(主代理自动匹配)
+
+每个项目首次派发前,ZCode 先用角色发现命令(`agents`,Phase 1 交付;本分支脚本的最小解析仅覆盖项目 `.claude/agents/` 与用户 `~/.claude/agents/`,冒号命名空间映射到子目录)获取该 `Cwd` 下可用角色清单,再依据任务类型、角色描述、声明的权限与模型、可写范围、任务间依赖选择角色。选择由 ZCode 主代理直接完成,不引入第二次模型调用做分类,不内置第三方固定角色名单。
+
+生成任务清单时,每条任务写明 `agent`、选择理由、输入、输出路径与验收条件。优先专用角色;无合适角色时明确记录缺失,由 ZCode 选择普通会话(不写 `agent`)继续。显式指定角色派发失败(未知、重名冲突、危险配置)返回 `config_error`,不得回退普通会话或改用其他角色重派。
+
+主会话角色(`--agent`,决定本次 CLI 会话的系统提示、工具与权限)与 CC 内部 Agent 调用是两件事:指定 `--agent` 只决定启动哪种角色的独立会话,不等于该会话内部能再启动子智能体;禁止递归委派的守卫同样适用。
+
 ### run:单任务执行
 
 ```bash
@@ -49,6 +57,8 @@ pwsh .../cc-delegate.ps1 run -Mode review -PromptFile task.md -Cwd C:/repo -Time
 | `-SessionId` | 指定新会话 UUID(可选);不指定则 CC 自己分配 |
 | `-Resume` | 恢复已有会话(等价 `resume` 命令) |
 | `-Model` | 显式指定模型;**留空继承 CC 配置**,这是默认行为 |
+| `-Agent <name>` | 指定主会话角色(可选);留空走普通会话。名称含冒号的按命名空间子目录解析(如 `ns:foo` → `.claude/agents/ns/foo.md`),含路径分隔符、空白或 `..` 直接 `config_error`;未找到、重名冲突、含 `bypassPermissions`/`hooks`/`mcpServers` 声明时启动前返回 `config_error`,禁止静默回退。确需使用危险角色时由用户或监督者显式传 `-AllowUnsafeAgent`(默认关闭) |
+| `-AllowUnsafeAgent` | 显式放行带危险配置的角色(默认关闭) |
 | `-Worktree <name>` | 在独立 git worktree 中执行(见下) |
 | `-MaxBudgetUsd` / `-MaxTurns` | 预算/轮次上限(可选) |
 | `-AllowedTools` / `-DisallowedTools` | 追加工具白/黑名单,逗号分隔 |
@@ -74,6 +84,8 @@ pwsh .../cc-delegate.ps1 resume -Resume <session_id> -PromptFile followup.md -Cw
 
 任意目录都可恢复(机器全局查找);上下文完整继承。取消的任务会话不丢,照样能 resume。
 
+resume 的角色规则:注册表里已记录会话角色时,resume 传 `-Agent` 必须与记录一致,否则 `config_error`;不传 `-Agent` 时沿用已记录角色续跑。未记录角色的旧会话允许 resume,但不得凭空引入新角色(传 `-Agent` 直接 `config_error`),脚本在 stderr 说明后按普通会话续跑。
+
 ### batch:多任务并行
 
 tasks.json:
@@ -82,7 +94,7 @@ tasks.json:
 {
   "max_parallel": 2,
   "tasks": [
-    {"id": "fix-add", "mode": "modify", "prompt_file": "t1.md", "cwd": "C:/repo", "worktree": "fix-add", "timeout_sec": 1800},
+    {"id": "fix-add", "mode": "modify", "prompt_file": "t1.md", "cwd": "C:/repo", "worktree": "fix-add", "timeout_sec": 1800, "agent": "<角色名>", "agent_reason": "选它的理由", "output": "验收看 diff", "acceptance": "测试通过"},
     {"id": "review-note", "mode": "review", "prompt_file": "t2.md", "cwd": "C:/repo"}
   ]
 }
@@ -92,7 +104,7 @@ tasks.json:
 pwsh .../cc-delegate.ps1 batch -TasksFile tasks.json -OutFile results.json
 ```
 
-进程级并行,每个任务独立 PID、独立超时/取消/日志。**并行代码修改必须各带独立 `worktree`**,避免文件冲突;只读任务可共享目录。
+进程级并行,每个任务独立 PID、独立超时/取消/日志。**并行代码修改必须各带独立 `worktree`**,避免文件冲突;只读任务可共享目录。每条任务可单独带 `agent` 字段(同一批可混用不同角色);不带 `agent` 的任务保持旧版普通会话行为,旧 `tasks.json` 无需改动即可继续跑。`agent_reason`/`output`/`acceptance` 是给 ZCode 的任务清单约定字段,脚本不消费,供验收时核对。
 
 ### status / cancel
 
