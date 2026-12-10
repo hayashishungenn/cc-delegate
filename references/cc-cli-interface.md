@@ -94,3 +94,14 @@ claude -p --output-format json --resume <session_id> < prompt2.txt
 
 - Windows 下 npm 安装的真实入口是 `bin\claude.exe`(原生二进制),直接以该 exe 启动进程,便于按 PID 杀进程树。
 - 超时/取消:`Process.Kill($true)`(kill entire process tree)。
+
+## 角色与嵌套 Agent(实测,2026-12-10,2.1.337)
+
+完整证据见 `docs/tasks/phase0-verification.md`。本节为接口层速查。
+
+- `--agent <name>`:print 模式下使整个会话以该角色运行(其系统提示替换默认提示);`--help` 原文:`Agent for the current session. Overrides the 'agent' setting.`。项目级 `.claude/agents/<name>.md` 实测生效。
+- 未知角色不存在回退:exit 1、stdout 为空,stderr 为 `--agent 'no-such-role' not found. Available agents: claude, Explore, general-purpose, Plan, probe-reviewer, statusline-setup`。该清单随本机文件实时合成且相对文档内置列表不完整,不是稳定枚举接口。
+- 嵌套 Agent 工具名为 `Agent`(旧名 `Task` 同样命中禁用);阻断写法:`--disallowedTools "Edit,Write,NotebookEdit,Agent,Task"`。对照实验:`subagent_stats.spawned` 由 1(且 `by_type` 含 `general-purpose`)降为 0。
+- ⚠️ `--disallowedTools` 是可变参数,会吞掉其后的位置参数:prompt 一律经 stdin 传入,且该参数放在命令末尾。
+- `--resume` 角色持久:省略 `--agent` 续跑保持原角色(实测回答原角色名);带相同 `--agent` 续跑正常。带不同 `--agent` 的行为未验证,调用方应先行比对、fail-closed。
+- `subagent_stats` 字段:`spawned`(实际启动的子智能体数)、`by_type`(按类型计数)、`max_depth`、`requested`、`completed/failed/killed/refused`。判断嵌套是否真实发生只看 `spawned`/`by_type`:实测阻断组 `num_turns=1`、`spawned=0`,但 result 文本仍声称子智能体已回复——自述文本不可信,不能作证据。
